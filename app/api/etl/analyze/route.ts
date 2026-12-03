@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server'
 import { hasAdminSession } from '@/lib/auth'
-import { getDatabase } from '@/lib/database'
+import { query } from '@/lib/database'
 import { analyzeCsv } from '@/lib/csv'
 
 export const runtime = 'nodejs'
@@ -17,8 +17,8 @@ export async function POST(request: Request) {
   if (file.size === 0 || file.size > 50 * 1024 * 1024) {
     return NextResponse.json({ error: 'Ukuran berkas harus lebih dari 0 dan tidak melebihi 50 MB.' }, { status: 400 })
   }
-  const db = getDatabase()
-  const analysis = analyzeCsv(db, await file.text())
-  const existingRows = Number(db.prepare('SELECT COUNT(*) AS c FROM rides').get()?.c ?? 0)
+  const analysis = await analyzeCsv(await file.text())
+  const [stats] = await query<{ c: number | string }>('SELECT COUNT(*) AS c FROM rides')
+  const existingRows = Number(stats.c)
   return NextResponse.json({ ...analysis, fileName: file.name, fileSize: file.size, databaseRows: existingRows })
 }

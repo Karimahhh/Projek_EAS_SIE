@@ -1,6 +1,5 @@
 import { NextResponse } from 'next/server'
 import { hasAdminSession } from '@/lib/auth'
-import { getDatabase } from '@/lib/database'
 import { insertManualRide, type ManualRideInput } from '@/lib/csv'
 
 export const runtime = 'nodejs'
@@ -33,7 +32,7 @@ export async function POST(request: Request) {
   }
 
   try {
-    return NextResponse.json(insertManualRide(getDatabase(), body))
+    return NextResponse.json(await insertManualRide(body))
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Data gagal disimpan.'
     return NextResponse.json({ error: message }, { status: 400 })

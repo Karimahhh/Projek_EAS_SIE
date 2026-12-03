@@ -1,7 +1,6 @@
 import { NextResponse } from 'next/server'
 import { hasAdminSession } from '@/lib/auth'
 import { deleteSelectedRides } from '@/lib/csv'
-import { getDatabase } from '@/lib/database'
 
 export const runtime = 'nodejs'
 
@@ -25,7 +24,7 @@ export async function POST(request: Request) {
   }
 
   try {
-    return NextResponse.json(deleteSelectedRides(getDatabase(), rideIds))
+    return NextResponse.json(await deleteSelectedRides(rideIds))
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Baris yang dipilih gagal dihapus.'
     return NextResponse.json({ error: message }, { status: 500 })

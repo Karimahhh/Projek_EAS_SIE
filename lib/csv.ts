@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import type { DatabaseSync } from 'node:sqlite'
+import { query, transaction } from './database'
 
 const columns = [
   'booking_id', 'booking_date', 'booking_time', 'booking_status', 'customer_id',
@@ -26,8 +26,8 @@ const databaseHeaders = [
   'Customer Rating', 'Payment Method',
 ]
 
-const statementSql = `INSERT INTO rides (${columns.join(', ')})
-  VALUES (${columns.map(() => '?').join(', ')})`
+const insertColumnsSql = `INSERT INTO rides (${columns.join(', ')})`
+const BATCH_SIZE = 200
 
 function parseRecords(text: string, onRecord: (record: string[]) => void) {
   const source = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text
@@ -123,57 +123,68 @@ function parseBookingRecord(record: string[], rowNumber: number) {
 
 export type ImportMode = 'replace' | 'append'
 
-export function importCsv(db: DatabaseSync, text: string, source: string, mode: ImportMode = 'replace') {
+export async function importCsv(text: string, source: string, mode: ImportMode = 'replace') {
   let headerSeen = false
   let rowNumber = 0
   let imported = 0
   let skipped = 0
-  const insert = db.prepare(statementSql)
-  const recordImport = db.prepare(
-    'INSERT INTO dataset_imports (source, row_count, checksum) VALUES (?, ?, ?)',
-  )
-
-  db.exec('BEGIN IMMEDIATE')
-  try {
-    // Abaikan Booking ID yang sudah tersimpan atau berulang di berkas yang sama.
-    const knownIds = new Set(
-      mode === 'append'
-        ? (db.prepare('SELECT booking_id FROM rides').all() as { booking_id: string }[]).map(r => r.booking_id)
-        : [],
-    )
-    parseRecords(text, record => {
-      rowNumber++
-      if (!headerSeen) {
-        const problem = headerError(record)
-        if (problem) throw new Error(problem)
-        headerSeen = true
-        if (mode === 'replace') db.exec('DELETE FROM rides')
-        return
-      }
-
-      const { id, values } = parseBookingRecord(record, rowNumber)
-
-      if (knownIds.has(id)) { skipped++; return }
-      knownIds.add(id)
-      const ordered = databaseHeaders.map(header => values[headersIndex(header)])
-      insert.run(...ordered)
-      imported++
+  const statements: { text: string; values?: unknown[] }[] = []
+  if (mode === 'replace') statements.push({ text: 'DELETE FROM rides' })
+  let batch: unknown[][] = []
+  const queueBatch = () => {
+    if (batch.length === 0) return
+    const rowPlaceholders = batch.map(() => `(${columns.map(() => '?').join(', ')})`)
+    statements.push({
+      text: `${insertColumnsSql} VALUES ${rowPlaceholders.join(', ')}`,
+      values: batch.flat(),
     })
-
-    if (!headerSeen) throw new Error('CSV tidak memiliki baris pemesanan untuk diimpor.')
-    if (imported === 0) {
-      throw new Error(skipped > 0
-        ? `Semua ${skipped.toLocaleString('id-ID')} baris sudah ada di database (Booking ID sama). Tidak ada data baru yang ditambahkan.`
-        : 'CSV tidak memiliki baris pemesanan untuk diimpor.')
-    }
-    recordImport.run(mode === 'append' ? `${source} (tambah)` : source, imported, createHash('sha256').update(text).digest('hex'))
-    const { totalRows, latestDate } = refreshMetadata(db)
-    db.exec('COMMIT')
-    return { mode, rowCount: imported, skipped, totalRows, latestDate }
-  } catch (error) {
-    db.exec('ROLLBACK')
-    throw error
+    batch = []
   }
+  const existingRows = mode === 'append'
+    ? await query<{ booking_id: string }>('SELECT booking_id FROM rides')
+    : []
+  const knownIds = new Set(existingRows.map(row => row.booking_id))
+
+  parseRecords(text, record => {
+    rowNumber++
+    if (!headerSeen) {
+      const problem = headerError(record)
+      if (problem) throw new Error(problem)
+      headerSeen = true
+      return
+    }
+
+    const { id, values } = parseBookingRecord(record, rowNumber)
+    if (knownIds.has(id)) { skipped++; return }
+    knownIds.add(id)
+    batch.push(databaseHeaders.map(header => values[headersIndex(header)]))
+    imported++
+    if (batch.length === BATCH_SIZE) queueBatch()
+  })
+
+  if (!headerSeen) throw new Error('CSV tidak memiliki baris pemesanan untuk diimpor.')
+  if (imported === 0) {
+    throw new Error(skipped > 0
+      ? `Semua ${skipped.toLocaleString('id-ID')} baris sudah ada di database (Booking ID sama). Tidak ada data baru yang ditambahkan.`
+      : 'CSV tidak memiliki baris pemesanan untuk diimpor.')
+  }
+
+  queueBatch()
+  statements.push({
+    text: 'INSERT INTO dataset_imports (source, row_count, checksum) VALUES (?, ?, ?)',
+    values: [mode === 'append' ? `${source} (tambah)` : source, imported, createHash('sha256').update(text).digest('hex')],
+  })
+  statements.push(
+    { text: "INSERT INTO metadata (key, value) SELECT 'row_count', COUNT(*)::text FROM rides WHERE TRUE ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value" },
+    { text: "INSERT INTO metadata (key, value) SELECT 'latest_date', COALESCE(MAX(booking_date), '') FROM rides WHERE TRUE ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value" },
+  )
+  await transaction(statements)
+  const [stats] = await query<{ total: number | string; latest: string | null }>(
+    'SELECT COUNT(*) AS total, MAX(booking_date) AS latest FROM rides',
+  )
+  const totalRows = Number(stats.total)
+  const latestDate = stats.latest ?? ''
+  return { mode, rowCount: imported, skipped, totalRows, latestDate }
 }
 
 export type AnalysisSample = {
@@ -190,8 +201,8 @@ const MAX_SAMPLES = 12
 
 // Langkah 1 ETL: membaca & memeriksa CSV tanpa mengubah database sedikit pun.
 // Hasilnya dipakai untuk menentukan lanjut ke Timpa, Tambah (import), atau Input Manual.
-export function analyzeCsv(db: DatabaseSync, text: string) {
-  const existing = new Set((db.prepare('SELECT booking_id FROM rides').all() as { booking_id: string }[]).map(r => r.booking_id))
+export async function analyzeCsv(text: string) {
+  const existing = new Set((await query<{ booking_id: string }>('SELECT booking_id FROM rides')).map(r => r.booking_id))
   const seenInFile = new Set<string>()
   const statusCounts: Record<string, number> = {}
   const errors: { row: number; message: string }[] = []
@@ -272,48 +283,53 @@ function headersIndex(header: string) {
 }
 
 // Menyegarkan jumlah baris & tanggal terbaru. Dipanggil setiap data berubah.
-export function refreshMetadata(db: DatabaseSync) {
-  const stats = db.prepare('SELECT COUNT(*) AS total, MAX(booking_date) AS latest FROM rides').get() as
-    { total: number; latest: string | null }
+export async function refreshMetadata() {
+  const [stats] = await query<{ total: number | string; latest: string | null }>(
+    'SELECT COUNT(*) AS total, MAX(booking_date) AS latest FROM rides',
+  )
   const totalRows = Number(stats.total)
   const latestDate = stats.latest ?? ''
-  db.prepare("INSERT OR REPLACE INTO metadata (key, value) VALUES ('row_count', ?)").run(String(totalRows))
-  db.prepare("INSERT OR REPLACE INTO metadata (key, value) VALUES ('latest_date', ?)").run(latestDate)
+  await transaction([
+    { text: "INSERT INTO metadata (key, value) VALUES ('row_count', ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", values: [String(totalRows)] },
+    { text: "INSERT INTO metadata (key, value) VALUES ('latest_date', ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", values: [latestDate] },
+  ])
   return { totalRows, latestDate }
 }
 
-export function clearDataset(db: DatabaseSync) {
-  db.exec('BEGIN IMMEDIATE')
-  try {
-    const deletedRows = Number(db.prepare('SELECT COUNT(*) AS total FROM rides').get()?.total ?? 0)
-    db.exec('DELETE FROM rides; DELETE FROM dataset_imports; DELETE FROM metadata;')
-    const { totalRows, latestDate } = refreshMetadata(db)
-    db.exec('COMMIT')
-    return { deletedRows, totalRows, latestDate }
-  } catch (error) {
-    db.exec('ROLLBACK')
-    throw error
-  }
+export async function clearDataset() {
+  const [stats] = await query<{ total: number | string }>('SELECT COUNT(*) AS total FROM rides')
+  const deletedRows = Number(stats.total)
+  await transaction([
+    { text: 'DELETE FROM rides' },
+    { text: 'DELETE FROM dataset_imports' },
+    { text: 'DELETE FROM metadata' },
+    { text: "INSERT INTO metadata (key, value) VALUES ('row_count', '0')" },
+    { text: "INSERT INTO metadata (key, value) VALUES ('latest_date', '')" },
+  ])
+  return { deletedRows, totalRows: 0, latestDate: '' }
 }
 
-export function deleteSelectedRides(db: DatabaseSync, rideIds: number[]) {
+export async function deleteSelectedRides(rideIds: number[]) {
   if (rideIds.length === 0 || rideIds.length > 1000 ||
       rideIds.some(id => !Number.isSafeInteger(id) || id <= 0)) {
     throw new Error('Daftar pemesanan yang dipilih tidak valid.')
   }
 
   const ids = [...new Set(rideIds)]
-  db.exec('BEGIN IMMEDIATE')
-  try {
-    const placeholders = ids.map(() => '?').join(', ')
-    const deletedRows = Number(db.prepare(`DELETE FROM rides WHERE ride_id IN (${placeholders})`).run(...ids).changes)
-    const { totalRows, latestDate } = refreshMetadata(db)
-    db.exec('COMMIT')
-    return { deletedRows, totalRows, latestDate }
-  } catch (error) {
-    db.exec('ROLLBACK')
-    throw error
-  }
+  const [before] = await query<{ total: number | string }>(
+    `SELECT COUNT(*) AS total FROM rides WHERE ride_id IN (${ids.map(() => '?').join(', ')})`,
+    ids,
+  )
+  const deletedRows = Number(before.total)
+  await transaction([
+    { text: `DELETE FROM rides WHERE ride_id IN (${ids.map(() => '?').join(', ')})`, values: ids },
+    { text: "INSERT INTO metadata (key, value) SELECT 'row_count', COUNT(*)::text FROM rides WHERE TRUE ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value" },
+    { text: "INSERT INTO metadata (key, value) SELECT 'latest_date', COALESCE(MAX(booking_date), '') FROM rides WHERE TRUE ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value" },
+  ])
+  const [stats] = await query<{ total: number | string; latest: string | null }>(
+    'SELECT COUNT(*) AS total, MAX(booking_date) AS latest FROM rides',
+  )
+  return { deletedRows, totalRows: Number(stats.total), latestDate: stats.latest ?? '' }
 }
 
 export const BOOKING_STATUSES = [
@@ -338,7 +354,7 @@ function number(value: unknown, label: string, min: number, max: number) {
 }
 
 // Input manual (satu baris pemesanan) lewat form. Validasi mengikuti aturan yang sama dengan impor CSV.
-export function insertManualRide(db: DatabaseSync, input: ManualRideInput) {
+export async function insertManualRide(input: ManualRideInput) {
   const id = bookingId(text(input.booking_id))
   const date = text(input.booking_date)
   const time = text(input.booking_time)
@@ -346,7 +362,9 @@ export function insertManualRide(db: DatabaseSync, input: ManualRideInput) {
   const reason = text(input.reason)
 
   if (!id) throw new Error('Booking ID wajib diisi.')
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || new Date(`${date}T00:00:00.000Z`).toISOString().slice(0, 10) !== date) {
+  const timestamp = Date.parse(`${date}T00:00:00.000Z`)
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(timestamp) ||
+      new Date(timestamp).toISOString().slice(0, 10) !== date) {
     throw new Error('Tanggal tidak valid. Gunakan format YYYY-MM-DD.')
   }
   if (time && !/^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/.test(time)) throw new Error('Waktu tidak valid. Gunakan format HH:MM atau HH:MM:SS.')
@@ -371,31 +389,32 @@ export function insertManualRide(db: DatabaseSync, input: ManualRideInput) {
     throw new Error('Alasan pembatalan / ketidaklengkapan wajib diisi untuk status ini.')
   }
 
-  db.exec('BEGIN IMMEDIATE')
-  try {
-    if (db.prepare('SELECT 1 FROM rides WHERE booking_id = ? LIMIT 1').get(id)) {
-      throw new Error(`Booking ID ${id} sudah ada di database.`)
-    }
-    const byCustomer = status === 'Cancelled by Customer'
-    const byDriver = status === 'Cancelled by Driver'
-    const incomplete = status === 'Incomplete'
-    // Urutan nilai sama dengan `columns` di atas.
-    const row = [
-      id, date, time || null, status, text(input.customer_id), vehicle,
-      text(input.pickup_location) || null, text(input.drop_location) || null, vtat, ctat,
-      byCustomer ? 1 : null, byCustomer ? reason : null,
-      byDriver ? 1 : null, byDriver ? reason : null,
-      incomplete ? 1 : null, incomplete ? reason : null,
-      bookingValue, distance, driverRating, customerRating, payment || null,
-    ]
-    db.prepare(statementSql).run(...row)
-    db.prepare('INSERT INTO dataset_imports (source, row_count, checksum) VALUES (?, ?, ?)')
-      .run('input-manual', 1, createHash('sha256').update(JSON.stringify(row)).digest('hex'))
-    const { totalRows, latestDate } = refreshMetadata(db)
-    db.exec('COMMIT')
-    return { bookingId: id, totalRows, latestDate }
-  } catch (error) {
-    db.exec('ROLLBACK')
-    throw error
-  }
+  const byCustomer = status === 'Cancelled by Customer'
+  const byDriver = status === 'Cancelled by Driver'
+  const incomplete = status === 'Incomplete'
+  const row = [
+    id, date, time || null, status, text(input.customer_id), vehicle,
+    text(input.pickup_location) || null, text(input.drop_location) || null, vtat, ctat,
+    byCustomer ? 1 : null, byCustomer ? reason : null,
+    byDriver ? 1 : null, byDriver ? reason : null,
+    incomplete ? 1 : null, incomplete ? reason : null,
+    bookingValue, distance, driverRating, customerRating, payment || null,
+  ]
+  const [existing] = await query<{ booking_id: string }>(
+    'SELECT booking_id FROM rides WHERE booking_id = ? LIMIT 1', [id],
+  )
+  if (existing) throw new Error(`Booking ID ${id} sudah ada di database.`)
+
+  await transaction([
+    { text: `${insertColumnsSql} VALUES (${columns.map(() => '?').join(', ')})`, values: row },
+    { text: 'INSERT INTO dataset_imports (source, row_count, checksum) VALUES (?, ?, ?)', values: ['input-manual', 1, createHash('sha256').update(JSON.stringify(row)).digest('hex')] },
+    { text: "INSERT INTO metadata (key, value) SELECT 'row_count', COUNT(*)::text FROM rides WHERE TRUE ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value" },
+    { text: "INSERT INTO metadata (key, value) SELECT 'latest_date', COALESCE(MAX(booking_date), '') FROM rides WHERE TRUE ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value" },
+  ])
+  const [stats] = await query<{ total: number | string; latest: string | null }>(
+    'SELECT COUNT(*) AS total, MAX(booking_date) AS latest FROM rides',
+  )
+  const totalRows = Number(stats.total)
+  const latestDate = stats.latest ?? ''
+  return { bookingId: id, totalRows, latestDate }
 }

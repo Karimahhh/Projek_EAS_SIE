@@ -1,6 +1,5 @@
 import { NextResponse } from 'next/server'
 import { hasAdminSession } from '@/lib/auth'
-import { getDatabase } from '@/lib/database'
 import { importCsv, type ImportMode } from '@/lib/csv'
 
 export const runtime = 'nodejs'
@@ -27,7 +26,7 @@ export async function POST(request: Request) {
   }
 
   try {
-    const result = importCsv(getDatabase(), await file.text(), file.name, mode)
+    const result = await importCsv(await file.text(), file.name, mode)
     return NextResponse.json({ ...result, fileName: file.name })
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Proses impor CSV gagal.'
